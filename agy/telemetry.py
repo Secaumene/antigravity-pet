@@ -40,6 +40,8 @@ LS_SERVICE = "exa.language_server_pb.LanguageServerService"
 HUD_LIVE_MAX_AGE_SECONDS = 15.0
 PET_METER_MAX_AGE_SECONDS = 90.0
 ACTIVE_HOOK_MAX_AGE_SECONDS = 7200.0
+CLI_RUNNING_GRACE_MS = 120_000
+CLI_HOOK_RUNNING_GRACE_MS = 20_000
 RUNNING_STATUS = "CASCADE_RUN_STATUS_RUNNING"
 _SPAWNED_SUBAGENT_RE = re.compile(
     r'Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([0-9a-f\-]{36})"',
@@ -193,6 +195,8 @@ class LiveSnapshot:
     ai_comment_text: str = ""
     ai_comment_trigger: str = ""
     milestone: MilestoneEvent | None = None
+    last_activity_ms: int = 0
+    host_label: str = ""
 
     def quota_for(self, kind: str) -> tuple[float | None, str | None]:
         """Remaining % and reset time of the 5-hour (``"5h"``) or weekly window.
@@ -672,6 +676,7 @@ def summarize_conversation(
         conversations=list(conversations or []),
         user_tier_name=user_tier_name,
         account_id=account_id or conversation.account_id,
+        last_activity_ms=max(conversation.last_modified_ms, latest.created_ms if latest else 0),
     )
 
 
@@ -750,6 +755,11 @@ def snapshot_from_hud_live(payload: dict[str, Any], *, pinned_id: str = "", sour
         ai_comment_text=str(ai_raw.get("text") or ""),
         ai_comment_trigger=str(ai_raw.get("trigger") or ""),
         milestone=milestone,
+        last_activity_ms=max(
+            to_int(chosen.get("lastUserInputMs")) or (parse_iso_ms(chosen.get("lastUserInputTime")) or 0),
+            parse_iso_ms(chosen.get("lastModifiedTime")) or 0,
+            to_int(chosen.get("lastUserViewMs")) or (parse_iso_ms(chosen.get("lastUserViewTime")) or 0),
+        ),
         conversations=[
             (str(c.get("conversationId")), str(c.get("title") or c.get("conversationId", "")[:8]))
             for c in convs
@@ -882,8 +892,127 @@ class LanguageServerClient:
 # --------------------------------------------------------------------------
 
 
+def classify_tool_category(tool_name: str) -> str:
+    name = (tool_name or "").lower()
+    if not name:
+        return ""
+    if any(k in name for k in ("run_command", "command_status", "send_command", "terminal", "shell", "bash")):
+        return "terminal"
+    if any(k in name for k in ("edit", "write", "replace", "create", "delete", "patch")):
+        return "edit"
+    if any(k in name for k in ("search", "grep", "find", "glob", "web")):
+        return "search"
+    if any(k in name for k in ("subagent", "swarm", "workflow")):
+        return "subagent"
+    if any(k in name for k in ("read", "view", "list", "outline")):
+        return "read"
+    return "tool"
+
+
+def parse_transcript_activity(
+    lines: Iterable[str],
+    *,
+    mtime_ms: int,
+    hook: dict[str, Any] | None = None,
+    conversation_id: str = "",
+    now_ms: int | None = None,
+) -> tuple[str, str, str, int]:
+    """Infer live status (RUNNING/IDLE), latest tool name/category, and activity timestamp from a CLI transcript."""
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    last_record: dict[str, Any] | None = None
+    last_tool_name = ""
+    last_created_ms = 0
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        last_record = obj
+        created = parse_iso_ms(obj.get("created_at")) or 0
+        if created > last_created_ms:
+            last_created_ms = created
+        if obj.get("type") == "PLANNER_RESPONSE":
+            calls = [
+                str(c.get("name"))
+                for c in (obj.get("tool_calls") or [])
+                if isinstance(c, dict) and c.get("name")
+            ]
+            if calls:
+                last_tool_name = calls[-1]
+            else:
+                last_tool_name = ""
+
+    hook_ms = 0
+    hook_event = ""
+    if hook and (not conversation_id or str(hook.get("conversationId") or "") == conversation_id):
+        hook_ms = to_int(hook.get("updatedMs"))
+        hook_event = str(hook.get("hookEventName") or "")
+
+    activity_ms = max(mtime_ms, last_created_ms, hook_ms)
+    status = "IDLE"
+    fresh_transcript = mtime_ms > 0 and (now - mtime_ms) <= CLI_RUNNING_GRACE_MS
+    if last_record is not None and fresh_transcript:
+        rec_type = str(last_record.get("type") or "")
+        rec_status = str(last_record.get("status") or "").upper()
+        has_tools = bool(last_record.get("tool_calls"))
+        if (
+            rec_status in ("RUNNING", "PENDING", "IN_PROGRESS")
+            or rec_type in ("USER_INPUT", "GENERIC")
+            or (rec_type == "PLANNER_RESPONSE" and has_tools)
+        ):
+            status = RUNNING_STATUS
+    if (
+        status != RUNNING_STATUS
+        and hook_event == "PreInvocation"
+        and hook_ms > 0
+        and (now - hook_ms) <= CLI_HOOK_RUNNING_GRACE_MS
+        and hook_ms >= mtime_ms - 1000
+    ):
+        status = RUNNING_STATUS
+
+    tool_name = last_tool_name if status == RUNNING_STATUS else ""
+    return status, tool_name, classify_tool_category(tool_name), activity_ms
+
+
 def default_app_data_root() -> Path:
     return Path.home() / ".gemini" / "antigravity"
+
+
+def default_extra_app_data_roots(primary: Path | None = None) -> list[Path]:
+    """Discover sibling Antigravity data roots (e.g. ``antigravity-cli``, ``antigravity-ide``)."""
+    base = (primary or default_app_data_root()).resolve()
+    parent = base.parent
+    candidates: list[Path] = []
+    for name in ("antigravity-cli", "antigravity-ide"):
+        path = parent / name
+        if path.is_dir():
+            candidates.append(path)
+    env_extra = os.environ.get("AGY_EXTRA_APP_DATA_DIRS", "").strip()
+    if env_extra:
+        for chunk in env_extra.split(os.pathsep):
+            chunk = chunk.strip()
+            if chunk:
+                p = Path(chunk).expanduser()
+                if p.is_dir():
+                    candidates.append(p)
+    seen: set[Path] = {base}
+    out: list[Path] = []
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        if resolved in seen:
+            continue
+        if (cand / "brain").is_dir() or (cand / "sidecar_data").is_dir() or (cand / "annotations").is_dir():
+            seen.add(resolved)
+            out.append(cand)
+    return out
 
 
 @dataclass
@@ -906,11 +1035,20 @@ class TelemetryCollector:
         self,
         app_data_root: Path | None = None,
         *,
+        extra_app_data_roots: Iterable[Path] | None = None,
+        remote_store: Any = None,
         ls_client: LanguageServerClient | None = None,
         use_language_server: bool = True,
         ledger_path: Path | None = None,
     ) -> None:
         self.root = Path(app_data_root) if app_data_root else default_app_data_root()
+        if extra_app_data_roots is not None:
+            self.extra_roots: list[Path] = [Path(p) for p in extra_app_data_roots]
+        elif app_data_root is None:
+            self.extra_roots = default_extra_app_data_roots(self.root)
+        else:
+            self.extra_roots = []
+        self.remote_store = remote_store
         self.ls = ls_client or LanguageServerClient()
         self.use_language_server = use_language_server
         self.ledger = UsageLedger(ledger_path) if ledger_path else None
@@ -928,6 +1066,7 @@ class TelemetryCollector:
         self._transcript_cache: dict[str, tuple[float, ConversationUsage]] = {}
         self._annotation_cache: dict[str, tuple[int, int, str]] = {}
         self._active_session_cache: tuple[int, dict[str, Any] | None] = (-1, None)
+        self._extra_active_session_cache: dict[str, tuple[int, dict[str, Any] | None]] = {}
         self._milestone_cache: dict[str, tuple[tuple[int, int, bool], MilestoneEvent | None]] = {}
         self._rpc_milestone_cache: dict[str, MilestoneEvent | None] = {}
 
@@ -1736,21 +1875,386 @@ class TelemetryCollector:
             snap.milestone = self._milestone_from_transcript(snap.conversation_id, is_running=snap.running)
         return snap
 
+    # ----- extra roots (CLI / IDE) & remote SSH bridge ----------------------
+
+    def _read_active_session_at(
+        self,
+        root: Path,
+        max_age_seconds: float = ACTIVE_HOOK_MAX_AGE_SECONDS,
+    ) -> dict[str, Any] | None:
+        path = root / "sidecar_data" / "agy-pet" / "active_session.json"
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        cache_key = str(path)
+        cached = self._extra_active_session_cache.get(cache_key)
+        if not cached or cached[0] != st.st_mtime_ns:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            data = raw if isinstance(raw, dict) else None
+            self._extra_active_session_cache[cache_key] = (st.st_mtime_ns, data)
+        else:
+            data = cached[1]
+        if not data:
+            return None
+        cid = str(data.get("conversationId") or "").strip()
+        if not cid:
+            return None
+        updated_ms = to_int(data.get("updatedMs")) or int(st.st_mtime * 1000)
+        if (time.time() * 1000 - updated_ms) > max_age_seconds * 1000:
+            return None
+        return {**data, "conversationId": cid, "updatedMs": updated_ms}
+
+    def _read_annotation_at(self, root: Path, cid: str) -> tuple[int, str]:
+        if not cid:
+            return 0, ""
+        path = root / "annotations" / f"{cid}.pbtxt"
+        try:
+            mtime_ns = path.stat().st_mtime_ns
+        except OSError:
+            return 0, ""
+        cache_key = f"{root}::{cid}"
+        cached = self._annotation_cache.get(cache_key)
+        if cached and cached[0] == mtime_ns:
+            return cached[1], cached[2]
+        try:
+            view_ms, title = parse_annotation_pbtxt(path.read_bytes())
+        except OSError:
+            return 0, ""
+        self._annotation_cache[cache_key] = (mtime_ns, view_ms, title)
+        return view_ms, title
+
+    def _transcript_conversations_for_root(self, root: Path, *, limit: int = 120) -> list[ConversationUsage]:
+        brain = root / "brain"
+        if not brain.is_dir():
+            return []
+        paths: list[tuple[float, Path]] = []
+        try:
+            for child in brain.iterdir():
+                path = child / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    paths.append((path.stat().st_mtime, path))
+                except OSError:
+                    continue
+        except OSError:
+            return []
+        paths.sort(reverse=True)
+        selected = paths[:limit]
+        spawned_ids: set[str] = set()
+        for _mtime, path in selected:
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "Created the following subagent" in raw:
+                for m in _SPAWNED_SUBAGENT_RE.finditer(raw):
+                    spawned_ids.add(m.group(1).lower())
+        labels = self._known_labels()
+        result: list[ConversationUsage] = []
+        for _mtime, path in selected:
+            conv = self._transcript_conversation(
+                path,
+                spawned_subagent_ids=spawned_ids,
+                label_map=labels,
+            )
+            if conv is not None:
+                result.append(conv)
+        return result
+
+    def _live_from_cli_roots(self, pinned_id: str) -> LiveSnapshot | None:
+        if not self.extra_roots:
+            return None
+        now_ms = int(time.time() * 1000)
+        labels = self._known_labels()
+        best_snap: LiveSnapshot | None = None
+        all_listing: list[tuple[str, str]] = []
+        seen_listing: set[str] = set()
+
+        for root in self.extra_roots:
+            hook = self._read_active_session_at(root)
+            brain = root / "brain"
+            convs = self._transcript_conversations_for_root(root, limit=12)
+            known_ids = {c.conversation_id for c in convs}
+            extra_ids: list[str] = []
+            if pinned_id and pinned_id not in known_ids:
+                extra_ids.append(pinned_id)
+            if hook and hook["conversationId"] not in known_ids and hook["conversationId"] not in extra_ids:
+                extra_ids.append(hook["conversationId"])
+            for cid in extra_ids:
+                p = brain / cid / ".system_generated" / "logs" / "transcript.jsonl"
+                conv = self._transcript_conversation(p, label_map=labels)
+                if conv is not None:
+                    convs.append(conv)
+            if not convs and not hook:
+                continue
+
+            activity_meta: dict[str, tuple[str, str, str, int]] = {}
+            running_count = 0
+            for conv in convs:
+                tpath = brain / conv.conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+                try:
+                    lines = tpath.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    lines = []
+                status, tool_name, tool_cat, act_ms = parse_transcript_activity(
+                    lines,
+                    mtime_ms=conv.last_modified_ms,
+                    hook=hook,
+                    conversation_id=conv.conversation_id,
+                    now_ms=now_ms,
+                )
+                conv.status = status
+                if RUNNING_STATUS in status:
+                    running_count += 1
+                view_ms, pb_title = self._read_annotation_at(root, conv.conversation_id)
+                if pb_title and conv.title.startswith("会话 "):
+                    conv.title = clean_title(pb_title)
+                activity_meta[conv.conversation_id] = (status, tool_name, tool_cat, max(act_ms, view_ms))
+                if conv.conversation_id not in seen_listing:
+                    seen_listing.add(conv.conversation_id)
+                    all_listing.append((conv.conversation_id, conv.title))
+
+            conv_map = {c.conversation_id: c for c in convs}
+            target: ConversationUsage | None = None
+            target_tool = ""
+            target_cat = ""
+            target_act_ms = 0
+            selected_model_label = ""
+
+            if pinned_id and pinned_id in conv_map:
+                target = conv_map[pinned_id]
+                _st, target_tool, target_cat, target_act_ms = activity_meta[pinned_id]
+            elif convs:
+                hook_cid = hook["conversationId"] if hook else ""
+                hook_ms = hook["updatedMs"] if hook else 0
+                max_conv_act = max((activity_meta[c.conversation_id][3] for c in convs), default=0)
+                if hook and hook_cid not in conv_map and hook_ms > max_conv_act:
+                    title = clean_title(str(hook.get("lastUserInput") or hook.get("title") or "")) or "新对话"
+                    is_hook_running = (
+                        str(hook.get("hookEventName") or "") == "PreInvocation"
+                        and (now_ms - hook_ms) <= CLI_HOOK_RUNNING_GRACE_MS
+                    )
+                    target = ConversationUsage(
+                        conversation_id=hook_cid,
+                        title=title,
+                        status=RUNNING_STATUS if is_hook_running else "IDLE",
+                        last_modified_ms=hook_ms,
+                        steps=[],
+                    )
+                    target_act_ms = hook_ms
+                    if is_hook_running:
+                        running_count += 1
+                else:
+                    chosen = max(
+                        convs,
+                        key=lambda c: (
+                            c.running,
+                            activity_meta[c.conversation_id][3],
+                            c.last_modified_ms,
+                        ),
+                    )
+                    target = chosen
+                    _st, target_tool, target_cat, target_act_ms = activity_meta[chosen.conversation_id]
+            elif hook is not None:
+                hook_cid = hook["conversationId"]
+                hook_ms = hook["updatedMs"]
+                title = clean_title(str(hook.get("lastUserInput") or hook.get("title") or "")) or "新对话"
+                is_hook_running = (
+                    str(hook.get("hookEventName") or "") == "PreInvocation"
+                    and (now_ms - hook_ms) <= CLI_HOOK_RUNNING_GRACE_MS
+                )
+                target = ConversationUsage(
+                    conversation_id=hook_cid,
+                    title=title,
+                    status=RUNNING_STATUS if is_hook_running else "IDLE",
+                    last_modified_ms=hook_ms,
+                    steps=[],
+                )
+                target_act_ms = hook_ms
+                if is_hook_running:
+                    running_count += 1
+
+            if target is None:
+                continue
+            if hook and hook.get("conversationId") == target.conversation_id and hook.get("modelName"):
+                raw_m = str(hook["modelName"])
+                selected_model_label = labels.get(raw_m) or prettify_model(raw_m)
+
+            snap = summarize_conversation(
+                target,
+                source="cli",
+                selected_model_label=selected_model_label,
+                conversations=all_listing[:12],
+            )
+            snap.latest_tool_name = target_tool
+            snap.latest_tool_category = target_cat
+            snap.running_sessions_count = running_count
+            snap.last_activity_ms = max(snap.last_activity_ms, target_act_ms)
+            tpath = brain / target.conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+            if tpath.is_file():
+                snap.milestone = read_latest_milestone_from_transcript(
+                    target.conversation_id, tpath, is_running=snap.running
+                )
+
+            if pinned_id and snap.conversation_id == pinned_id:
+                return snap
+            if best_snap is None or (snap.running, snap.last_activity_ms) > (best_snap.running, best_snap.last_activity_ms):
+                best_snap = snap
+
+        if best_snap is not None:
+            best_snap.conversations = all_listing[:12]
+        return best_snap
+
+    def _live_from_remote(self, pinned_id: str) -> LiveSnapshot | None:
+        if self.remote_store is None:
+            return None
+        try:
+            entries = self.remote_store.active_entries()
+        except Exception:
+            return None
+        if not entries:
+            return None
+
+        chosen = None
+        if pinned_id:
+            chosen = next((e for e in entries if str(e.get("conversationId") or "") == pinned_id), None)
+        chosen = chosen or entries[0]
+
+        def _num(key: str) -> float | None:
+            val = chosen.get(key)
+            return float(val) if isinstance(val, (int, float)) else None
+
+        cid = str(chosen.get("conversationId") or "")
+        host = str(chosen.get("host") or chosen.get("hostname") or "").strip()
+        raw_title = clean_title(str(chosen.get("title") or chosen.get("lastUserInput") or "")) or f"会话 {cid[:8]}"
+        title = f"[{host}] {raw_title}" if (host and not raw_title.startswith(f"[{host}]")) else raw_title
+        status = str(chosen.get("status") or "IDLE")
+        raw_model = str(chosen.get("selectedModelLabel") or chosen.get("modelLabel") or chosen.get("modelName") or "")
+        model_label = self._labels.get(raw_model) or (prettify_model(raw_model) if raw_model and ("-" in raw_model or "_" in raw_model) else raw_model)
+        last_step_model = str(chosen.get("lastStepModelLabel") or model_label)
+        ctx_used = to_int(chosen.get("contextUsedTokens"))
+        ctx_limit = to_int(chosen.get("contextLimitTokens")) or infer_context_limit(last_step_model, model_label)
+        tool_name = str(chosen.get("latestToolName") or "")
+        tool_cat = str(chosen.get("latestToolCategory") or classify_tool_category(tool_name))
+        updated_ms = to_int(chosen.get("updatedMs") or chosen.get("lastActivityMs")) or int(time.time() * 1000)
+
+        listing = [
+            (
+                str(e.get("conversationId") or ""),
+                (
+                    f"[{e.get('host')}] {clean_title(str(e.get('title') or e.get('lastUserInput') or '')) or str(e.get('conversationId') or '')[:8]}"
+                    if e.get("host")
+                    else (clean_title(str(e.get("title") or e.get("lastUserInput") or "")) or str(e.get("conversationId") or "")[:8])
+                ),
+            )
+            for e in entries[:12]
+            if e.get("conversationId")
+        ]
+        running_count = sum(1 for e in entries if RUNNING_STATUS in str(e.get("status") or "") or str(e.get("status") or "").upper() == "RUNNING")
+        return LiveSnapshot(
+            source="ssh_cli",
+            conversation_id=cid,
+            title=title,
+            status=status,
+            selected_model_label=model_label,
+            last_step_model_label=last_step_model,
+            latest_decode_tps=_num("latestDecodeTokPerSec"),
+            latest_e2e_tps=_num("latestE2eTokPerSec"),
+            latest_ttft_ms=_num("latestTtftMs"),
+            avg_decode_tps=_num("avgDecodeTokPerSec"),
+            quota_remaining_pct=_num("quotaRemainingPct"),
+            quota_reset_time=chosen.get("quotaResetTime"),
+            quota_windows=parse_quota_buckets(chosen.get("quotaBuckets")),
+            cache_hit_pct=_num("cacheHitRatePct") or 0.0,
+            context_used_tokens=ctx_used,
+            context_limit_tokens=ctx_limit,
+            cumulative_total_tokens=to_int(chosen.get("cumulativeTotalTokens")),
+            conversations=listing,
+            user_tier_name=str(chosen.get("userTierName") or ""),
+            account_id=str(chosen.get("accountId") or ""),
+            waiting_for_user=bool(chosen.get("waitingForUser")),
+            latest_tool_name=tool_name,
+            latest_tool_category=tool_cat,
+            running_sessions_count=running_count,
+            last_activity_ms=updated_ms,
+            host_label=host,
+        )
+
+    @staticmethod
+    def _merge_conversations_list(*snapshots: LiveSnapshot | None, limit: int = 18) -> list[tuple[str, str]]:
+        merged: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for snap in snapshots:
+            if snap is None:
+                continue
+            for cid, title in snap.conversations:
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    merged.append((cid, title))
+                    if len(merged) >= limit:
+                        return merged
+        return merged
+
+    @staticmethod
+    def _inherit_quota(target: LiveSnapshot, donor: LiveSnapshot | None) -> None:
+        if donor is None or target is donor:
+            return
+        if not target.quota_windows and donor.quota_windows:
+            target.quota_windows = list(donor.quota_windows)
+        if target.quota_remaining_pct is None and donor.quota_remaining_pct is not None:
+            target.quota_remaining_pct = donor.quota_remaining_pct
+            target.quota_reset_time = donor.quota_reset_time
+        if not target.user_tier_name and donor.user_tier_name:
+            target.user_tier_name = donor.user_tier_name
+        if not target.account_id and donor.account_id:
+            target.account_id = donor.account_id
+
+    def _merge_extra_conversations(self, fetched: list[ConversationUsage], *, limit: int) -> list[ConversationUsage]:
+        if not self.extra_roots:
+            return fetched
+        existing = {c.conversation_id for c in fetched if c.steps}
+        merged = list(fetched)
+        for root in self.extra_roots:
+            for conv in self._transcript_conversations_for_root(root, limit=limit):
+                if conv.conversation_id not in existing:
+                    existing.add(conv.conversation_id)
+                    merged.append(conv)
+        return merged
+
     # ----- public API -------------------------------------------------------------
 
     def live_snapshot(self, pinned_id: str = "") -> LiveSnapshot | None:
+        desktop_snap: LiveSnapshot | None = None
         if self.use_language_server:
             try:
-                snapshot = self._live_from_ls(pinned_id)
-                if snapshot is not None:
-                    return snapshot
+                desktop_snap = self._live_from_ls(pinned_id)
             except Exception:  # any LS failure must fall through to file sources
-                pass
-        return (
-            self._live_from_pet_file(pinned_id)
-            or self._live_from_hud_file(pinned_id)
-            or self._live_from_transcripts(pinned_id)
-        )
+                desktop_snap = None
+        if desktop_snap is None:
+            desktop_snap = self._live_from_pet_file(pinned_id) or self._live_from_hud_file(pinned_id)
+
+        cli_snap = self._live_from_cli_roots(pinned_id)
+        remote_snap = self._live_from_remote(pinned_id)
+
+        candidates = [s for s in (remote_snap, cli_snap, desktop_snap) if s is not None]
+        if not candidates:
+            return self._live_from_transcripts(pinned_id)
+
+        winner: LiveSnapshot | None = None
+        if pinned_id:
+            for cand in (remote_snap, cli_snap, desktop_snap):
+                if cand is not None and cand.conversation_id == pinned_id:
+                    winner = cand
+                    break
+        if winner is None:
+            winner = max(candidates, key=lambda s: (s.running, s.last_activity_ms))
+
+        self._inherit_quota(winner, desktop_snap)
+        winner.conversations = self._merge_conversations_list(winner, desktop_snap, cli_snap, remote_snap)
+        return winner
 
     def _meter_from_pet_file(self, *, include_subagents: bool, live: LiveSnapshot | None) -> MeterReport | None:
         path = self.pet_meter_path
@@ -1850,6 +2354,7 @@ class TelemetryCollector:
                 fetched: list[ConversationUsage] = []
                 for cid, summary in self._ls_summaries()[:limit]:
                     fetched.append(self._ls_conversation(cid, summary))
+                fetched = self._merge_extra_conversations(fetched, limit=limit)
                 if self.ledger is not None:
                     self.ledger.ingest(
                         fetched,
@@ -1883,7 +2388,10 @@ class TelemetryCollector:
         if pet_report is not None:
             return pet_report
 
-        fetched = self._transcript_conversations(limit=max(limit, 120))
+        fetched = self._merge_extra_conversations(
+            self._transcript_conversations(limit=max(limit, 120)),
+            limit=max(limit, 120),
+        )
         tier_name = (live.user_tier_name if live else "") or ""
         acct_id = (live.account_id if live else "") or ""
         labels = self._known_labels()
@@ -1903,8 +2411,9 @@ class TelemetryCollector:
             accounts = [(acct_id, tier_name)] if acct_id else []
         active_id = live.conversation_id if live else ""
         active = next((c for c in conversations if c.conversation_id == active_id), conversations[0] if conversations else None)
+        report_source = live.source if (live and live.source in ("cli", "ssh_cli")) else "transcript"
         return MeterReport(
-            "transcript",
+            report_source,
             build_model_rows(conversations),
             len(conversations),
             active,

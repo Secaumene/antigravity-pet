@@ -8,7 +8,7 @@
  */
 
 import { existsSync, mkdirSync, openSync, readSync, closeSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
 function readStdin() {
@@ -113,6 +113,29 @@ async function main() {
       const dst = join(outDir, 'active_session.json');
       writeFileSync(tmp, JSON.stringify(record), 'utf8');
       renameSync(tmp, dst);
+
+      const bridgeUrl = String(process.env.AGY_PET_BRIDGE_URL || '').trim();
+      if (bridgeUrl) {
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          const token = String(process.env.AGY_PET_BRIDGE_TOKEN || '').trim();
+          if (token) headers['X-Agy-Pet-Token'] = token;
+          const isPre = record.hookEventName === 'PreInvocation';
+          await fetch(bridgeUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              ...record,
+              host: String(process.env.AGY_PET_HOST_LABEL || '').trim() || hostname(),
+              status: isPre ? 'CASCADE_RUN_STATUS_RUNNING' : 'IDLE',
+              title: record.lastUserInput || '',
+            }),
+            signal: AbortSignal.timeout(1200),
+          });
+        } catch {
+          // Remote bridge push is best-effort and must never block the agent loop.
+        }
+      }
     }
   } catch {
     // Hook must stay completely non-blocking on malformed stdin or disk issues.

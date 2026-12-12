@@ -68,6 +68,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "meter_theme": "light",
         "meter_default_tab": "overview",
         "language": "auto",
+        "remote_bridge_enabled": True,
+        "remote_bridge_port": 18926,
+        "remote_bridge_token": "",
     },
 }
 

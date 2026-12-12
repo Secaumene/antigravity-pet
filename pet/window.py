@@ -36,6 +36,7 @@ from agy.autonomy import AgyAutonomy, AutonomyCommand, AutonomyInput, WindowTarg
 from agy.characters import FORMS, FORM_IDS, form_by_id, form_tagline, normalize_form
 from agy.hud_bar import HudBar
 from agy.reactions import ReactionTracker, TOOL_STATUS_NAMES, greeting_for_moment, tool_status_name
+from agy.remote_bridge import DEFAULT_REMOTE_BRIDGE_PORT, RemoteBridgeServer, RemoteTelemetryStore
 from agy.service import TelemetryService
 from agy.telemetry import SubagentInfo, TelemetryCollector
 from agy.token_meter import TokenMeterWindow
@@ -2461,12 +2462,20 @@ class PetWindow(QWidget):
         self._autonomy_next = 0.0
         self._next_config_poll = 0.0
         self._last_user_idle: float | None = None
+        self.remote_store = RemoteTelemetryStore()
         self.telemetry = TelemetryService(
             TelemetryCollector(
+                remote_store=self.remote_store,
                 use_language_server=bool(settings.get("use_language_server", True)),
                 ledger_path=self.paths.ledger_path,
             ),
             parent=self,
+        )
+        self.remote_bridge = RemoteBridgeServer(
+            self.remote_store,
+            port=int(settings.get("remote_bridge_port") or DEFAULT_REMOTE_BRIDGE_PORT),
+            token=str(settings.get("remote_bridge_token") or ""),
+            on_update=self.telemetry.refresh_now,
         )
         self.telemetry.pinned_conversation = str(settings.get("pinned_conversation") or "")
         self.hud_bar = HudBar(
@@ -2502,6 +2511,8 @@ class PetWindow(QWidget):
         self._hud_anchor: tuple[int, int, int, int] | None = None
         if settings.get("telemetry_enabled", True):
             self.telemetry.start()
+            if settings.get("remote_bridge_enabled", True):
+                self.remote_bridge.start()
         if settings.get("hud_mode") == "floating":
             self.hud_bar.restore_floating_position()
 
@@ -4416,6 +4427,8 @@ class PetWindow(QWidget):
     def quit_app(self) -> None:
         self.save_snapshot()
         self.telemetry.stop()
+        if hasattr(self, "remote_bridge"):
+            self.remote_bridge.stop()
         self.subagent_clones.close_all()
         if hasattr(self, "milestone_popup"):
             self.milestone_popup.dismiss(immediate=True)

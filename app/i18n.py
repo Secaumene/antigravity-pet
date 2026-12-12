@@ -430,6 +430,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "hud.source.ls": {"zh": "语言服务实时", "en": "Language Server Live", "ja": "言語サーバー（リアルタイム）"},
     "hud.source.pet_live": {"zh": "AGY 桌宠插件实时", "en": "AGY Pet Plugin Live", "ja": "AGY ペット連携（リアルタイム）"},
     "hud.source.hud_live": {"zh": "Token Meter 侧边栏", "en": "Token Meter Sidecar", "ja": "Token Meter サイドカー"},
+    "hud.source.cli": {"zh": "AGY CLI 本地实时", "en": "AGY CLI Live", "ja": "AGY CLI（リアルタイム）"},
+    "hud.source.ssh_cli": {"zh": "SSH AGY CLI 远程实时", "en": "SSH AGY CLI Remote", "ja": "SSH AGY CLI（リモート）"},
     "hud.source.transcript": {"zh": "本地会话日志（离线）", "en": "Local Transcripts (Offline)", "ja": "ローカルログ（オフライン）"},
     "hud.cap.week": {"zh": "周", "en": "Wk", "ja": "週"},
     "hud.cap.cache": {"zh": "缓存", "en": "Cache", "ja": "キャッシュ"},
@@ -533,6 +535,8 @@ STRINGS: dict[str, dict[str, str]] = {
     "meter.source.ls": {"zh": "实时 · 本地语言服务", "en": "Live · Language Server", "ja": "ライブ · 言語サーバー"},
     "meter.source.pet_live": {"zh": "实时 · AGY 桌宠插件", "en": "Live · AGY Pet Plugin", "ja": "ライブ · AGY ペット連携"},
     "meter.source.hud_live": {"zh": "实时 · 侧边栏桥接", "en": "Live · Sidecar Bridge", "ja": "ライブ · サイドカー連携"},
+    "meter.source.cli": {"zh": "实时 · 本地 AGY CLI", "en": "Live · Local AGY CLI", "ja": "ライブ · ローカル AGY CLI"},
+    "meter.source.ssh_cli": {"zh": "实时 · SSH AGY CLI", "en": "Live · SSH AGY CLI", "ja": "ライブ · SSH AGY CLI"},
     "meter.source.transcript": {
         "zh": "离线 · 本地会话日志（无配额、速率为估算）",
         "en": "Offline · Local Transcripts (no quota, estimated speed)",

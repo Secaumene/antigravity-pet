@@ -39,6 +39,8 @@ SOURCE_NAMES = {
     "ls": "语言服务实时",
     "pet_live": "AGY 桌宠插件实时",
     "hud_live": "Token Meter 侧边栏",
+    "cli": "AGY CLI 本地实时",
+    "ssh_cli": "SSH AGY CLI 远程实时",
     "transcript": "本地会话日志（离线）",
 }
 
