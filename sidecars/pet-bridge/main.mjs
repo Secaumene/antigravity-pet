@@ -15,8 +15,13 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { AiCommentEngine, normalizeLanguageSetting, resolveAiLang } from './ai_comment.mjs';
 import { extractMilestoneFromRpcSteps, readLatestMilestoneFromTranscript } from './milestone.mjs';
+
+function normalizeLanguageSetting(value) {
+  const s = String(value || 'auto').trim().toLowerCase();
+  if (s === 'zh' || s === 'en' || s === 'ja' || s === 'auto') return s;
+  return 'auto';
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -181,11 +186,9 @@ function readBridgeSettings() {
     return {
       autoLaunchPet: Boolean(raw?.autoLaunchPet),
       checkUpdates: raw?.checkUpdates === undefined ? true : Boolean(raw.checkUpdates),
-      aiComments: Boolean(raw?.aiComments),
-      aiPrivacy: raw?.aiPrivacy === 'minimal' ? 'minimal' : 'title',
     };
   } catch {
-    return { autoLaunchPet: false, checkUpdates: true, aiComments: false, aiPrivacy: 'title' };
+    return { autoLaunchPet: false, checkUpdates: true };
   }
 }
 
@@ -194,8 +197,6 @@ function writeBridgeSettings(patch) {
   const next = {
     autoLaunchPet: patch.autoLaunchPet !== undefined ? Boolean(patch.autoLaunchPet) : current.autoLaunchPet,
     checkUpdates: patch.checkUpdates !== undefined ? Boolean(patch.checkUpdates) : current.checkUpdates,
-    aiComments: patch.aiComments !== undefined ? Boolean(patch.aiComments) : current.aiComments,
-    aiPrivacy: patch.aiPrivacy === 'minimal' || patch.aiPrivacy === 'title' ? patch.aiPrivacy : current.aiPrivacy,
   };
   atomicWriteJson(join(resolvePetDataDir(), 'bridge_settings.json'), next);
   return next;
@@ -445,7 +446,6 @@ function syncInstalledPluginFilesFromRepo() {
     'hooks/track_session.mjs',
     'skills/agy-pet/SKILL.md',
     'sidecars/pet-bridge/main.mjs',
-    'sidecars/pet-bridge/ai_comment.mjs',
     'sidecars/pet-bridge/milestone.mjs',
     'sidecars/pet-bridge/index.html',
     'sidecars/pet-bridge/app.js',
@@ -1284,13 +1284,6 @@ function launchPet() {
 let tickBusy = false;
 let lastPetPayload = null;
 let hostFocus = { conversationId: '', workspaceUris: [], updatedMs: 0 };
-let prevActiveSignal = null;
-
-const aiEngine = new AiCommentEngine({
-  lsRpc,
-  petRoot: PET_ROOT,
-  budgetFile: join(resolvePetDataDir(), 'ai_budget.json'),
-});
 
 const TOOL_CATEGORY_MAP = new Map([
   ['read_file', 'reading'],
@@ -1808,63 +1801,6 @@ async function updatePetLiveFile() {
       maybeCheckForUpdates().catch(() => {});
     }
 
-    // Trigger optional zero-API-key AI comment only on salient transitions.
-    if (active) {
-      const isRunning = active.status === 'CASCADE_RUN_STATUS_RUNNING';
-      const activeQuota = active.quotaRemainingPct ?? selectedQuota?.remainingPct ?? null;
-      const petCfg = readPetConfig();
-      const activeForm = petCfg.follow_model
-        ? formForModelLabel(active.lastStepModelLabel || active.selectedModelLabel) || petCfg.form
-        : petCfg.form;
-      let aiTrigger = '';
-      if (prevActiveSignal && prevActiveSignal.cid === active.conversationId) {
-        if (prevActiveSignal.running && !isRunning) {
-          if (active.terminationReason === 'ERROR') aiTrigger = 'turn_error';
-          else if ((active.steps || 0) - (prevActiveSignal.steps || 0) >= 4) aiTrigger = 'turn_done_big';
-        } else if (!prevActiveSignal.waiting && active.waitingForUser) {
-          aiTrigger = 'waiting_user';
-        } else if (activeSubagents.length >= 2 && (prevActiveSignal.subagents || 0) < 2) {
-          aiTrigger = 'subagent_many';
-        } else if (activeQuota !== null && prevActiveSignal.quota !== null) {
-          if (activeQuota <= 10 && prevActiveSignal.quota > 10) aiTrigger = 'quota_critical';
-          else if (activeQuota - prevActiveSignal.quota >= 12) aiTrigger = 'quota_refilled';
-        }
-      }
-      prevActiveSignal = {
-        cid: active.conversationId,
-        running: isRunning,
-        steps: active.steps || 0,
-        waiting: Boolean(active.waitingForUser),
-        subagents: activeSubagents.length,
-        quota: activeQuota,
-      };
-      if (aiTrigger && bridge.aiComments) {
-        aiEngine
-          .maybeGenerate({
-            enabled: true,
-            trigger: aiTrigger,
-            formId: activeForm,
-            facts: {
-              title: active.title,
-              modelLabel: active.lastStepModelLabel || active.selectedModelLabel,
-              steps: active.steps || 0,
-              subagents: activeSubagents.length,
-              quotaPct: activeQuota,
-              toolCategory: active.latestToolCategory || '',
-            },
-            modelState,
-            privacyLevel: bridge.aiPrivacy,
-            lang: resolveAiLang(petCfg.language),
-          })
-          .catch(() => {});
-      }
-    }
-
-    const freshAiComment =
-      aiEngine.latestComment && Date.now() - aiEngine.latestComment.createdAtMs < 60_000
-        ? aiEngine.latestComment
-        : null;
-
     const payload = {
       updatedAt: new Date().toISOString(),
       updatedMs: Date.now(),
@@ -1887,7 +1823,6 @@ async function updatePetLiveFile() {
       latestToolName: String(active?.latestToolName || ''),
       latestToolCategory: String(active?.latestToolCategory || ''),
       activeSubagents,
-      aiComment: freshAiComment,
       milestone: active?.milestone || null,
       active,
       conversations: convSnapList,
@@ -2018,7 +1953,6 @@ app.api(
       petStatus,
       agyConfig: readPetConfig(),
       bridgeSettings,
-      aiBudgetUsage: aiEngine.budget.usage,
       updateStatus: {
         ...updCache,
         hasUpdate: Boolean(bridgeSettings.checkUpdates && updCache.hasUpdate),
@@ -2076,8 +2010,6 @@ app.api(
     const bridgePatch = {};
     if (typeof patch.autoLaunchPet === 'boolean') bridgePatch.autoLaunchPet = patch.autoLaunchPet;
     if (typeof patch.checkUpdates === 'boolean') bridgePatch.checkUpdates = patch.checkUpdates;
-    if (typeof patch.aiComments === 'boolean') bridgePatch.aiComments = patch.aiComments;
-    if (patch.aiPrivacy === 'minimal' || patch.aiPrivacy === 'title') bridgePatch.aiPrivacy = patch.aiPrivacy;
     const bridgeSettings = Object.keys(bridgePatch).length > 0 ? writeBridgeSettings(bridgePatch) : readBridgeSettings();
     if (patch.checkUpdates === true) {
       maybeCheckForUpdates().catch(() => {});

@@ -502,15 +502,6 @@
     $('chk-subagent-clones').checked = agy.subagent_clones !== false;
     $('chk-particles').checked = agy.particles !== false;
     $('chk-edge-dock').checked = agy.edge_dock !== false;
-    $('chk-ai-comments').checked = Boolean(state.bridgeSettings?.aiComments);
-    const aiUsage = state.aiBudgetUsage;
-    const aiLabel = $('lbl-ai-comments');
-    if (aiLabel) {
-      const suffix = aiUsage && aiUsage.calls > 0
-        ? t('aiUsageSuffix', { calls: aiUsage.calls, max: aiUsage.maxPerDay })
-        : '';
-      aiLabel.textContent = `${t('optAiComments')}${suffix}`;
-    }
     $('chk-auto-launch').checked = Boolean(state.bridgeSettings?.autoLaunchPet);
     $('chk-check-updates').checked = state.bridgeSettings?.checkUpdates !== false;
     $('sel-appearance').value = agy.hud_appearance || 'dialog';
@@ -716,7 +707,6 @@
   $('chk-subagent-clones').addEventListener('change', (e) => saveConfig({ subagent_clones: e.target.checked }));
   $('chk-particles').addEventListener('change', (e) => saveConfig({ particles: e.target.checked }));
   $('chk-edge-dock').addEventListener('change', (e) => saveConfig({ edge_dock: e.target.checked }));
-  $('chk-ai-comments').addEventListener('change', (e) => saveConfig({ aiComments: e.target.checked }));
   $('chk-auto-launch').addEventListener('change', (e) => saveConfig({ autoLaunchPet: e.target.checked }));
   $('chk-check-updates').addEventListener('change', (e) => saveConfig({ checkUpdates: e.target.checked }));
   $('sel-appearance').addEventListener('change', (e) => saveConfig({ hud_appearance: e.target.value }));
